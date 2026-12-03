@@ -1,0 +1,34 @@
+# Порт самого Promtail
+server:
+  http_listen_port: 9080
+
+# Здесь Promtail запоминает, до какого места дочитал логи
+positions:
+  filename: /tmp/positions.yaml
+
+# Куда отправлять логи
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+# Откуда брать логи
+scrape_configs:
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        # Берём только контейнеры нашей лабы
+        filters:
+          - name: label
+            values: ["com.docker.compose.project=lb-9"]
+    relabel_configs:
+      # Имя сервиса из docker-compose записываем в метку service
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label: service
+    pipeline_stages:
+      # Достаём из JSON поле level
+      - json:
+          expressions:
+            level: level
+      # и делаем его меткой
+      - labels:
+          level:

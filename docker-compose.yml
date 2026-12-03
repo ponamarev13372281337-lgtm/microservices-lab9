@@ -1,0 +1,375 @@
+# Вся система ЛР9 поднимается одной командой: docker compose up -d
+# Секреты берутся из файла .env
+
+# Одинаковая проверка здоровья для всех наших Python-сервисов:
+# сервис «здоров», если отвечает на /metrics (он есть у всех, даже у Payment и Notification)
+x-python-healthcheck: &python-healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/metrics')"]
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 15s
+
+services:
+  # ================= ИНФРАСТРУКТУРА =================
+
+  # Реестр сервисов Consul
+  consul:
+    image: consul:1.15.4
+    container_name: consul
+    ports:
+      - "8500:8500"
+    command: "agent -dev -client=0.0.0.0"
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - micro-net
+
+  # База данных PostgreSQL (каталог товаров, общая для catalog-1 и catalog-2)
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Скрипт создания таблицы выполняется при первом запуске
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - micro-net
+
+  # Брокер сообщений RabbitMQ (Payment -> Notification)
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - micro-net
+
+  # Брокер Kafka (режим KRaft, Zookeeper не нужен): события заказов
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 1
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - micro-net
+
+  # Одноразовый контейнер: создаёт топик orders-events и завершается.
+  # Нужен на чистой машине: consumer'ы должны подписаться на уже существующий топик
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: kafka-init
+    command: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--create", "--if-not-exists",
+              "--topic", "orders-events", "--partitions", "1", "--replication-factor", "1"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Веб-интерфейс для просмотра топиков Kafka
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8090:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # ================= БИЗНЕС-СЕРВИСЫ =================
+
+  # Авторизация (JWT)
+  auth:
+    build: ./auth_service
+    container_name: auth-service
+    environment:
+      - JWT_SECRET=${JWT_SECRET}
+      - INSTANCE_NAME=auth-service
+      - CONSUL_HOST=consul
+      - SERVICE_NAME=auth
+    healthcheck: *python-healthcheck
+    depends_on:
+      consul:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Каталог, инстанс №1
+  catalog-1:
+    build: ./catalog_service
+    container_name: catalog-1
+    environment:
+      - SERVICE_NAME=catalog
+      - INSTANCE_NAME=catalog-1
+      - CONSUL_HOST=consul
+      - DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    healthcheck: *python-healthcheck
+    depends_on:
+      consul:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Каталог, инстанс №2
+  catalog-2:
+    build: ./catalog_service
+    container_name: catalog-2
+    environment:
+      - SERVICE_NAME=catalog
+      - INSTANCE_NAME=catalog-2
+      - CONSUL_HOST=consul
+      - DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    healthcheck: *python-healthcheck
+    depends_on:
+      consul:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Оплата (gRPC-сервер, метрики на порту 8000)
+  payment:
+    build: ./payment_service
+    container_name: payment-service
+    environment:
+      - SERVICE_NAME=payment
+      - INSTANCE_NAME=payment-service
+      - RABBITMQ_HOST=rabbitmq
+      - PYTHONUNBUFFERED=1
+    healthcheck: *python-healthcheck
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Заказы (CQRS + Event Sourcing)
+  order:
+    build: ./order_service
+    container_name: order-service
+    environment:
+      - PAYMENT_HOST=payment-service
+      - PAYMENT_PORT=50051
+      - SERVICE_NAME=order
+      - INSTANCE_NAME=order-service
+      - CONSUL_HOST=consul
+      - EVENT_DB_PATH=/data/events.db
+      - READ_DB_PATH=/data/read_model.db
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_TOPIC=orders-events
+      - RABBITMQ_HOST=rabbitmq
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - order_data:/data
+    healthcheck: *python-healthcheck
+    depends_on:
+      consul:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      payment:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Уведомления (читает RabbitMQ)
+  notification:
+    build: ./notification_service
+    container_name: notification-service
+    environment:
+      - SERVICE_NAME=notification
+      - INSTANCE_NAME=notification-service
+      - RABBITMQ_HOST=rabbitmq
+      - PYTHONUNBUFFERED=1
+    healthcheck: *python-healthcheck
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Аналитика (читает события заказов из Kafka)
+  analytics:
+    build: ./analytics_service
+    container_name: analytics-service
+    environment:
+      - SERVICE_NAME=analytics
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_TOPIC=orders-events
+      - ANALYTICS_DB_PATH=/data/analytics.db
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - analytics_data:/data
+    healthcheck: *python-healthcheck
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - micro-net
+
+  # API Gateway: единая точка входа, JWT, rate limiting
+  gateway:
+    build: ./api_gateway
+    container_name: api-gateway
+    ports:
+      - "80:8000"
+    environment:
+      - JWT_SECRET=${JWT_SECRET}
+      - RATE_LIMIT_GENERAL=${RATE_LIMIT_GENERAL}
+      - RATE_LIMIT_LOGIN=${RATE_LIMIT_LOGIN}
+      - AUTH_URL=http://auth-service:8000
+      - CATALOG_URL=http://catalog-1:8000   # запасной адрес, если Consul недоступен
+      - CONSUL_HOST=consul
+      - ORDER_URL=http://order-service:8000
+      - ANALYTICS_URL=http://analytics-service:8000
+      - SERVICE_NAME=gateway
+    healthcheck: *python-healthcheck
+    # Gateway стартует последним, когда все сервисы за ним уже здоровы
+    depends_on:
+      auth:
+        condition: service_healthy
+      catalog-1:
+        condition: service_healthy
+      catalog-2:
+        condition: service_healthy
+      order:
+        condition: service_healthy
+      analytics:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # ================= НАБЛЮДАЕМОСТЬ =================
+
+  # Хранилище логов
+  loki:
+    image: grafana/loki:2.9.0
+    container_name: loki
+    ports:
+      - "3100:3100"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - micro-net
+
+  # Сборщик логов со всех контейнеров
+  promtail:
+    image: grafana/promtail:2.9.0
+    container_name: promtail
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./promtail-config.yml:/etc/promtail/config.yml:ro
+    command: -config.file=/etc/promtail/config.yml
+    depends_on:
+      loki:
+        condition: service_healthy
+    networks:
+      - micro-net
+
+  # Хранилище и интерфейс трейсов
+  jaeger:
+    image: jaegertracing/all-in-one:1.50
+    container_name: jaeger
+    ports:
+      - "16686:16686"   # интерфейс Jaeger
+      - "4318:4318"     # приём трейсов по OTLP HTTP
+    networks:
+      - micro-net
+
+  # Сбор и хранение метрик
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - micro-net
+
+  # Интерфейс для логов, метрик и трейсов
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # Источники данных и дашборды настраиваются автоматически
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      loki:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+      jaeger:
+        condition: service_started
+    networks:
+      - micro-net
+
+volumes:
+  postgres_data:
+  order_data:
+  analytics_data:
+  grafana_data:
+
+networks:
+  micro-net:
+    driver: bridge
