@@ -1,0 +1,7 @@
+pika
+grpcio
+grpcio-tools
+pybreaker
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+prometheus_client

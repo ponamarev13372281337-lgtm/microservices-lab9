@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+kafka-python
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi
+prometheus_client

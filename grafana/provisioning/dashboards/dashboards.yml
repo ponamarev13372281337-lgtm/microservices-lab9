@@ -1,0 +1,9 @@
+# Дашборды загружаются автоматически из папки /var/lib/grafana/dashboards
+apiVersion: 1
+
+providers:
+  - name: lr9-dashboards
+    folder: ЛР9
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+requests
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi
+prometheus_client
+psycopg2-binary

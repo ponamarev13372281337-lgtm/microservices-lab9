@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+PyJWT
+requests
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi
+opentelemetry-instrumentation-requests
+prometheus_client

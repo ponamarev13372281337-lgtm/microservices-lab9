@@ -1,0 +1,4 @@
+pika
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+prometheus_client

@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic
+requests
+PyJWT
+cryptography
+pika
+grpcio
+grpcio-tools
+protobuf
+pybreaker
+kafka-python
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi
+prometheus_client
